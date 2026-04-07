@@ -1,0 +1,124 @@
+const { Client, GatewayIntentBits, AuditLogEvent } = require('discord.js');
+const fs = require('fs');
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers
+  ]
+});
+
+const DB_FILE = './roles.json';
+const LOG_CHANNEL_NAME = "logs"; // crea un canal con este nombre
+
+process.on('uncaughtException', console.error);
+process.on('unhandledRejection', console.error);
+
+function loadData() {
+  if (!fs.existsSync(DB_FILE)) return {};
+  return JSON.parse(fs.readFileSync(DB_FILE));
+}
+
+function saveData(data) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+}
+
+// 🔁 Backup inmediato cuando hay cambios
+async function backupRoles(guild) {
+  const data = loadData();
+  data[guild.id] = {};
+
+  guild.roles.cache.forEach(role => {
+    if (role.managed) return;
+
+    data[guild.id][role.id] = {
+      name: role.name,
+      color: role.color,
+      permissions: role.permissions.bitfield,
+      members: role.members.map(m => m.id)
+    };
+  });
+
+  saveData(data);
+}
+
+// 📜 Logs
+function sendLog(guild, message) {
+  const channel = guild.channels.cache.find(c => c.name === LOG_CHANNEL_NAME);
+  if (channel) channel.send(message).catch(() => {});
+}
+
+// 🚀 Bot listo
+client.once('ready', () => {
+  console.log(`🔥 Bot activo como ${client.user.tag}`);
+
+  // Backup cada 1 min (más rápido)
+  setInterval(() => {
+    client.guilds.cache.forEach(guild => backupRoles(guild));
+  }, 60000);
+});
+
+// ⚡ Backup inmediato si cambian roles
+client.on('guildRoleUpdate', role => backupRoles(role.guild));
+client.on('guildRoleCreate', role => backupRoles(role.guild));
+
+// 🚨 Detectar eliminación
+client.on('roleDelete', async (role) => {
+  const data = loadData();
+  const guildData = data[role.guild.id];
+
+  if (!guildData || !guildData[role.id]) return;
+
+  const roleData = guildData[role.id];
+
+  // 🔍 Buscar quién lo eliminó
+  let executor = "Desconocido";
+  try {
+    const logs = await role.guild.fetchAuditLogs({
+      limit: 1,
+      type: AuditLogEvent.RoleDelete
+    });
+
+    const entry = logs.entries.first();
+    if (entry) executor = entry.executor;
+  } catch {}
+
+  sendLog(role.guild, `🚨 Rol eliminado: **${roleData.name}** por ${executor}`);
+
+  try {
+    // 🔁 Recrear rol
+    const newRole = await role.guild.roles.create({
+      name: roleData.name,
+      color: roleData.color,
+      permissions: roleData.permissions,
+      reason: "Auto-restauración"
+    });
+
+    // 👥 Reasignar miembros
+    for (const memberId of roleData.members) {
+      try {
+        const member = await role.guild.members.fetch(memberId);
+        await member.roles.add(newRole);
+      } catch {}
+    }
+
+    sendLog(role.guild, `✅ Rol restaurado: **${roleData.name}**`);
+
+    // 🚨 ANTI-NUKE
+    if (executor && executor.id !== client.user.id) {
+      try {
+        const member = await role.guild.members.fetch(executor.id);
+
+        // Quitar permisos peligrosos
+        await member.roles.set([]);
+
+        sendLog(role.guild, `⛔ Usuario castigado: ${executor.tag}`);
+      } catch {}
+    }
+
+  } catch (err) {
+    console.error(err);
+  }
+});
+
+client.login(process.env.TOKEN);
